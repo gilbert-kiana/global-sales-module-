@@ -1,0 +1,1661 @@
+<!DOCTYPE html>
+<!--
+  OnQ.Global Book a Meeting Widget
+  Single-file component for WordPress Avada Code Snippets
+  Paste this entire file content into: Avada → Code Snippets → Create New Snippet (Type: HTML)
+
+  Usage: Add <div id="onq-booker"></div> anywhere in your page content
+-->
+
+<div id="onq-booker"></div>
+
+<script>
+(function() {
+  'use strict';
+
+  // ============================================================================
+  // CONFIGURATION
+  // ============================================================================
+  const ONQ_WIDGET_CONFIG = {
+    businessHours: {
+      start: "08:00",
+      end: "16:00"
+    },
+    slotIntervalMinutes: 30,
+    minNoticeMinutes: 120,
+    slotBufferMinutes: 15,
+    timezoneDefault: null, // null = auto-detect
+    holidays: [], // e.g., ["2025-12-25", "2025-01-01"]
+    postEndpoint: "/wp-json/onq/v1/meeting-request",
+    recipientEmail: "gilbert.intabo@onq.global",
+    theme: {
+      primary: "#1261FF",
+      text: "#0B1120",
+      background: "#FFFFFF",
+      muted: "#6B7280",
+      radius: 18,
+      shadow: "0 8px 24px rgba(0,0,0,.08)"
+    }
+  };
+
+  // ============================================================================
+  // WIDGET CLASS
+  // ============================================================================
+  class OnQBookingWidget {
+    constructor(hostElement, config) {
+      this.host = hostElement;
+      this.config = config;
+      this.shadowRoot = this.host.attachShadow({ mode: 'open' });
+
+      // State
+      this.currentStep = 1; // 1=Calendar, 2=Details, 3=Confirm
+      this.selectedDate = null;
+      this.selectedTime = null;
+      this.bestOptionSlot = null;
+      this.userTimezone = this.config.timezoneDefault || this.detectTimezone();
+      this.formData = {
+        name: '',
+        email: '',
+        company: '',
+        notes: ''
+      };
+      this.widgetStartTime = Date.now();
+      this.currentMonth = new Date();
+      this.currentMonth.setDate(1);
+
+      this.init();
+    }
+
+    detectTimezone() {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone;
+      } catch (e) {
+        return 'UTC';
+      }
+    }
+
+    init() {
+      this.render();
+      this.attachEventListeners();
+      this.pushAnalyticsEvent('onq_widget_loaded', { timezone: this.userTimezone });
+    }
+
+    // ==========================================================================
+    // RENDER
+    // ==========================================================================
+    render() {
+      this.shadowRoot.innerHTML = `
+        ${this.getStyles()}
+        <div class="onq-widget">
+          <div class="onq-container">
+            ${this.renderHeader()}
+            ${this.renderSteps()}
+          </div>
+        </div>
+      `;
+    }
+
+    getStyles() {
+      const { primary, text, background, muted, radius, shadow } = this.config.theme;
+      return `
+        <style>
+          :host {
+            --onq-primary: ${primary};
+            --onq-text: ${text};
+            --onq-bg: ${background};
+            --onq-muted: ${muted};
+            --onq-radius: ${radius}px;
+            --onq-shadow: ${shadow};
+            --onq-error: #DC2626;
+            --onq-success: #059669;
+            --onq-border: #E5E7EB;
+            --onq-hover: #F3F4F6;
+          }
+
+          * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+          }
+
+          .onq-widget {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            font-size: 16px;
+            line-height: 1.5;
+            color: var(--onq-text);
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+          }
+
+          .onq-container {
+            max-width: 640px;
+            margin: 0 auto;
+            padding: 24px;
+            background: var(--onq-bg);
+            border-radius: var(--onq-radius);
+            box-shadow: var(--onq-shadow);
+          }
+
+          @media (max-width: 768px) {
+            .onq-container {
+              padding: 16px;
+              border-radius: calc(var(--onq-radius) * 0.75);
+            }
+          }
+
+          /* Header */
+          .onq-header {
+            text-align: center;
+            margin-bottom: 32px;
+          }
+
+          .onq-header h2 {
+            font-size: 28px;
+            font-weight: 700;
+            margin-bottom: 8px;
+            color: var(--onq-text);
+          }
+
+          .onq-header p {
+            font-size: 16px;
+            color: var(--onq-muted);
+          }
+
+          /* Progress indicator */
+          .onq-progress {
+            display: flex;
+            justify-content: center;
+            gap: 8px;
+            margin-bottom: 32px;
+          }
+
+          .onq-progress-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--onq-border);
+            transition: all 0.3s ease;
+          }
+
+          .onq-progress-dot.active {
+            background: var(--onq-primary);
+            width: 24px;
+            border-radius: 4px;
+          }
+
+          @media (prefers-reduced-motion: reduce) {
+            .onq-progress-dot {
+              transition: none;
+            }
+          }
+
+          /* Steps */
+          .onq-step {
+            display: none;
+            animation: onq-fade-in 0.3s ease;
+          }
+
+          .onq-step.active {
+            display: block;
+          }
+
+          @keyframes onq-fade-in {
+            from {
+              opacity: 0;
+              transform: translateY(8px);
+            }
+            to {
+              opacity: 1;
+              transform: translateY(0);
+            }
+          }
+
+          @media (prefers-reduced-motion: reduce) {
+            .onq-step {
+              animation: none;
+            }
+          }
+
+          /* Calendar */
+          .onq-calendar {
+            margin-bottom: 24px;
+          }
+
+          .onq-calendar-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+          }
+
+          .onq-calendar-title {
+            font-size: 20px;
+            font-weight: 600;
+            color: var(--onq-text);
+          }
+
+          .onq-calendar-nav {
+            display: flex;
+            gap: 8px;
+          }
+
+          .onq-btn-icon {
+            width: 36px;
+            height: 36px;
+            border: 1px solid var(--onq-border);
+            background: var(--onq-bg);
+            border-radius: 8px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s ease;
+            color: var(--onq-text);
+          }
+
+          .onq-btn-icon:hover {
+            background: var(--onq-hover);
+            border-color: var(--onq-primary);
+          }
+
+          .onq-btn-icon:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+
+          .onq-btn-icon:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+          }
+
+          .onq-calendar-weekdays {
+            display: grid;
+            grid-template-columns: repeat(7, 1fr);
+            gap: 4px;
+            margin-bottom: 8px;
+          }
+
+          .onq-weekday {
+            text-align: center;
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--onq-muted);
+            padding: 8px 4px;
+            text-transform: uppercase;
+          }
+
+          .onq-calendar-days {
+            display: grid;
+            grid-template-columns: repeat(7, 1fr);
+            gap: 4px;
+          }
+
+          .onq-day {
+            aspect-ratio: 1;
+            min-height: 44px;
+            border: 1px solid var(--onq-border);
+            background: var(--onq-bg);
+            border-radius: 8px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            transition: all 0.2s ease;
+            position: relative;
+          }
+
+          .onq-day:hover:not(:disabled) {
+            background: var(--onq-hover);
+            border-color: var(--onq-primary);
+          }
+
+          .onq-day:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+
+          .onq-day.selected {
+            background: var(--onq-primary);
+            color: white;
+            border-color: var(--onq-primary);
+          }
+
+          .onq-day:disabled {
+            opacity: 0.3;
+            cursor: not-allowed;
+            background: var(--onq-hover);
+          }
+
+          .onq-day.other-month {
+            opacity: 0.4;
+          }
+
+          /* Time slots */
+          .onq-timeslots {
+            margin-top: 24px;
+          }
+
+          .onq-timeslots-header {
+            font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 16px;
+            color: var(--onq-text);
+          }
+
+          .onq-timezone-selector {
+            margin-bottom: 16px;
+          }
+
+          .onq-timezone-selector label {
+            display: block;
+            font-size: 14px;
+            color: var(--onq-muted);
+            margin-bottom: 4px;
+          }
+
+          .onq-timezone-selector select {
+            width: 100%;
+            padding: 10px 12px;
+            border: 1px solid var(--onq-border);
+            border-radius: 8px;
+            font-size: 14px;
+            background: var(--onq-bg);
+            color: var(--onq-text);
+            cursor: pointer;
+          }
+
+          .onq-timezone-selector select:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+
+          .onq-timeslots-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+            gap: 8px;
+          }
+
+          @media (max-width: 480px) {
+            .onq-timeslots-grid {
+              grid-template-columns: repeat(2, 1fr);
+            }
+          }
+
+          .onq-timeslot {
+            min-height: 44px;
+            padding: 10px 16px;
+            border: 1px solid var(--onq-border);
+            background: var(--onq-bg);
+            border-radius: 8px;
+            cursor: pointer;
+            text-align: center;
+            font-size: 14px;
+            font-weight: 500;
+            transition: all 0.2s ease;
+            position: relative;
+          }
+
+          .onq-timeslot:hover:not(:disabled) {
+            background: var(--onq-hover);
+            border-color: var(--onq-primary);
+          }
+
+          .onq-timeslot:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+
+          .onq-timeslot.selected {
+            background: var(--onq-primary);
+            color: white;
+            border-color: var(--onq-primary);
+          }
+
+          .onq-timeslot.best-option {
+            border-color: var(--onq-primary);
+            border-width: 2px;
+          }
+
+          .onq-timeslot.best-option::after {
+            content: '★ Best option';
+            position: absolute;
+            top: -10px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 10px;
+            font-weight: 600;
+            color: var(--onq-primary);
+            background: var(--onq-bg);
+            padding: 2px 6px;
+            border-radius: 4px;
+            white-space: nowrap;
+          }
+
+          .onq-timeslot:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+          }
+
+          /* Form */
+          .onq-form {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+          }
+
+          .onq-form-group {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+          }
+
+          .onq-form-label {
+            font-size: 14px;
+            font-weight: 600;
+            color: var(--onq-text);
+          }
+
+          .onq-form-label .required {
+            color: var(--onq-error);
+          }
+
+          .onq-form-input,
+          .onq-form-textarea {
+            padding: 12px 16px;
+            border: 1px solid var(--onq-border);
+            border-radius: 8px;
+            font-size: 16px;
+            font-family: inherit;
+            background: var(--onq-bg);
+            color: var(--onq-text);
+            transition: all 0.2s ease;
+          }
+
+          .onq-form-input:focus,
+          .onq-form-textarea:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 0;
+            border-color: var(--onq-primary);
+          }
+
+          .onq-form-input.error,
+          .onq-form-textarea.error {
+            border-color: var(--onq-error);
+          }
+
+          .onq-form-textarea {
+            min-height: 100px;
+            resize: vertical;
+          }
+
+          .onq-form-error {
+            font-size: 14px;
+            color: var(--onq-error);
+          }
+
+          .onq-form-hint {
+            font-size: 13px;
+            color: var(--onq-muted);
+          }
+
+          /* Honeypot - hidden field */
+          .onq-honeypot {
+            position: absolute;
+            left: -9999px;
+            opacity: 0;
+            pointer-events: none;
+          }
+
+          /* Confirmation */
+          .onq-confirm-section {
+            margin-bottom: 24px;
+            padding: 20px;
+            background: var(--onq-hover);
+            border-radius: 12px;
+          }
+
+          .onq-confirm-section h3 {
+            font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 12px;
+            color: var(--onq-text);
+          }
+
+          .onq-confirm-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid var(--onq-border);
+          }
+
+          .onq-confirm-row:last-child {
+            border-bottom: none;
+          }
+
+          .onq-confirm-label {
+            font-size: 14px;
+            color: var(--onq-muted);
+          }
+
+          .onq-confirm-value {
+            font-size: 14px;
+            font-weight: 600;
+            color: var(--onq-text);
+            text-align: right;
+          }
+
+          /* Buttons */
+          .onq-btn-group {
+            display: flex;
+            gap: 12px;
+            margin-top: 24px;
+          }
+
+          @media (max-width: 480px) {
+            .onq-btn-group {
+              flex-direction: column;
+            }
+          }
+
+          .onq-btn {
+            flex: 1;
+            min-height: 48px;
+            padding: 12px 24px;
+            border: none;
+            border-radius: 10px;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+          }
+
+          .onq-btn-primary {
+            background: var(--onq-primary);
+            color: white;
+          }
+
+          .onq-btn-primary:hover:not(:disabled) {
+            background: color-mix(in srgb, var(--onq-primary) 85%, black);
+            transform: translateY(-1px);
+            box-shadow: 0 4px 12px rgba(18, 97, 255, 0.3);
+          }
+
+          .onq-btn-primary:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+
+          .onq-btn-secondary {
+            background: transparent;
+            color: var(--onq-text);
+            border: 1px solid var(--onq-border);
+          }
+
+          .onq-btn-secondary:hover:not(:disabled) {
+            background: var(--onq-hover);
+            border-color: var(--onq-primary);
+          }
+
+          .onq-btn-secondary:focus {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+
+          .onq-btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+            transform: none !important;
+          }
+
+          .onq-btn-loading {
+            position: relative;
+            color: transparent;
+          }
+
+          .onq-btn-loading::after {
+            content: '';
+            position: absolute;
+            width: 20px;
+            height: 20px;
+            top: 50%;
+            left: 50%;
+            margin-left: -10px;
+            margin-top: -10px;
+            border: 2px solid transparent;
+            border-top-color: currentColor;
+            border-radius: 50%;
+            animation: onq-spin 0.6s linear infinite;
+            color: white;
+          }
+
+          @keyframes onq-spin {
+            to { transform: rotate(360deg); }
+          }
+
+          /* Privacy link */
+          .onq-privacy {
+            text-align: center;
+            margin-top: 16px;
+            font-size: 13px;
+            color: var(--onq-muted);
+          }
+
+          .onq-privacy a {
+            color: var(--onq-primary);
+            text-decoration: none;
+          }
+
+          .onq-privacy a:hover {
+            text-decoration: underline;
+          }
+
+          /* Success state */
+          .onq-success {
+            text-align: center;
+            padding: 40px 20px;
+          }
+
+          .onq-success-icon {
+            width: 64px;
+            height: 64px;
+            margin: 0 auto 20px;
+            background: var(--onq-success);
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 32px;
+          }
+
+          .onq-success h3 {
+            font-size: 24px;
+            font-weight: 700;
+            margin-bottom: 12px;
+            color: var(--onq-text);
+          }
+
+          .onq-success p {
+            font-size: 16px;
+            color: var(--onq-muted);
+            margin-bottom: 8px;
+          }
+
+          /* Error message */
+          .onq-error-message {
+            padding: 16px;
+            background: color-mix(in srgb, var(--onq-error) 10%, transparent);
+            border: 1px solid var(--onq-error);
+            border-radius: 8px;
+            color: var(--onq-error);
+            font-size: 14px;
+            margin-bottom: 16px;
+          }
+
+          /* Utility */
+          .onq-hidden {
+            display: none !important;
+          }
+
+          .onq-text-center {
+            text-align: center;
+          }
+
+          .onq-mb-16 {
+            margin-bottom: 16px;
+          }
+
+          /* Focus visible polyfill */
+          .onq-widget :focus-visible {
+            outline: 2px solid var(--onq-primary);
+            outline-offset: 2px;
+          }
+        </style>
+      `;
+    }
+
+    renderHeader() {
+      const stepTitles = {
+        1: 'Pick a date & time',
+        2: 'Your details',
+        3: 'Confirm booking'
+      };
+
+      return `
+        <div class="onq-header">
+          <h2>Book a Meeting</h2>
+          <p>${stepTitles[this.currentStep]}</p>
+        </div>
+        <div class="onq-progress">
+          <div class="onq-progress-dot ${this.currentStep >= 1 ? 'active' : ''}"></div>
+          <div class="onq-progress-dot ${this.currentStep >= 2 ? 'active' : ''}"></div>
+          <div class="onq-progress-dot ${this.currentStep >= 3 ? 'active' : ''}"></div>
+        </div>
+      `;
+    }
+
+    renderSteps() {
+      return `
+        <div class="onq-step ${this.currentStep === 1 ? 'active' : ''}" data-step="1">
+          ${this.renderCalendarStep()}
+        </div>
+        <div class="onq-step ${this.currentStep === 2 ? 'active' : ''}" data-step="2">
+          ${this.renderDetailsStep()}
+        </div>
+        <div class="onq-step ${this.currentStep === 3 ? 'active' : ''}" data-step="3">
+          ${this.renderConfirmStep()}
+        </div>
+      `;
+    }
+
+    renderCalendarStep() {
+      const monthName = this.currentMonth.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+      const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+      return `
+        <div class="onq-calendar">
+          <div class="onq-calendar-header">
+            <div class="onq-calendar-title">${monthName}</div>
+            <div class="onq-calendar-nav">
+              <button class="onq-btn-icon" data-action="prev-month" aria-label="Previous month">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M10 12L6 8l4-4"/>
+                </svg>
+              </button>
+              <button class="onq-btn-icon" data-action="next-month" aria-label="Next month">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M6 12l4-4-4-4"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="onq-calendar-weekdays">
+            ${weekdays.map(day => `<div class="onq-weekday">${day}</div>`).join('')}
+          </div>
+          <div class="onq-calendar-days">
+            ${this.renderCalendarDays()}
+          </div>
+        </div>
+
+        <div class="onq-timezone-selector">
+          <label for="onq-timezone">Your timezone</label>
+          <select id="onq-timezone" data-action="change-timezone">
+            ${this.renderTimezoneOptions()}
+          </select>
+        </div>
+
+        <div class="onq-timeslots ${this.selectedDate ? '' : 'onq-hidden'}">
+          <div class="onq-timeslots-header">
+            Available times for ${this.selectedDate ? this.formatDate(this.selectedDate) : ''}
+          </div>
+          <div class="onq-timeslots-grid">
+            ${this.renderTimeSlots()}
+          </div>
+        </div>
+
+        <div class="onq-btn-group">
+          <button class="onq-btn onq-btn-primary" data-action="next-step" ${!this.selectedTime ? 'disabled' : ''}>
+            Continue
+          </button>
+        </div>
+      `;
+    }
+
+    renderCalendarDays() {
+      const firstDay = new Date(this.currentMonth);
+      const lastDay = new Date(this.currentMonth.getFullYear(), this.currentMonth.getMonth() + 1, 0);
+      const startingDayOfWeek = firstDay.getDay();
+
+      const days = [];
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      // Previous month's days
+      const prevMonthLastDay = new Date(this.currentMonth.getFullYear(), this.currentMonth.getMonth(), 0);
+      for (let i = startingDayOfWeek - 1; i >= 0; i--) {
+        const date = new Date(prevMonthLastDay);
+        date.setDate(date.getDate() - i);
+        days.push({ date, otherMonth: true, disabled: true });
+      }
+
+      // Current month's days
+      for (let i = 1; i <= lastDay.getDate(); i++) {
+        const date = new Date(this.currentMonth.getFullYear(), this.currentMonth.getMonth(), i);
+        const disabled = this.isDayDisabled(date);
+        const selected = this.selectedDate && this.isSameDay(date, this.selectedDate);
+        days.push({ date, otherMonth: false, disabled, selected });
+      }
+
+      // Next month's days to fill the grid
+      const remainingDays = 42 - days.length;
+      for (let i = 1; i <= remainingDays; i++) {
+        const date = new Date(this.currentMonth.getFullYear(), this.currentMonth.getMonth() + 1, i);
+        days.push({ date, otherMonth: true, disabled: true });
+      }
+
+      return days.map(({ date, otherMonth, disabled, selected }) => {
+        const classes = [
+          'onq-day',
+          otherMonth && 'other-month',
+          selected && 'selected'
+        ].filter(Boolean).join(' ');
+
+        return `
+          <button
+            class="${classes}"
+            data-action="select-day"
+            data-date="${date.toISOString()}"
+            ${disabled ? 'disabled' : ''}
+            aria-label="${date.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}"
+          >
+            ${date.getDate()}
+          </button>
+        `;
+      }).join('');
+    }
+
+    renderTimezoneOptions() {
+      const commonTimezones = [
+        'America/New_York',
+        'America/Chicago',
+        'America/Denver',
+        'America/Los_Angeles',
+        'America/Toronto',
+        'America/Vancouver',
+        'Europe/London',
+        'Europe/Paris',
+        'Europe/Berlin',
+        'Asia/Tokyo',
+        'Asia/Shanghai',
+        'Asia/Dubai',
+        'Australia/Sydney',
+        'Pacific/Auckland'
+      ];
+
+      const allTimezones = Intl.supportedValuesOf ? Intl.supportedValuesOf('timeZone') : commonTimezones;
+      const uniqueTimezones = [...new Set([this.userTimezone, ...commonTimezones, ...allTimezones])];
+
+      return uniqueTimezones.map(tz => {
+        return `<option value="${tz}" ${tz === this.userTimezone ? 'selected' : ''}>${tz}</option>`;
+      }).join('');
+    }
+
+    renderTimeSlots() {
+      if (!this.selectedDate) return '';
+
+      const slots = this.getAvailableTimeSlots(this.selectedDate);
+      const bestSlot = this.bestOptionSlot;
+
+      return slots.map(slot => {
+        const isBest = bestSlot && slot.start.getTime() === bestSlot.start.getTime();
+        const isSelected = this.selectedTime && slot.start.getTime() === this.selectedTime.start.getTime();
+
+        const classes = [
+          'onq-timeslot',
+          isBest && 'best-option',
+          isSelected && 'selected'
+        ].filter(Boolean).join(' ');
+
+        return `
+          <button
+            class="${classes}"
+            data-action="select-time"
+            data-start="${slot.start.toISOString()}"
+            data-end="${slot.end.toISOString()}"
+            aria-label="${this.formatTime(slot.start)} to ${this.formatTime(slot.end)}"
+          >
+            ${this.formatTime(slot.start)}
+          </button>
+        `;
+      }).join('');
+    }
+
+    renderDetailsStep() {
+      return `
+        <form class="onq-form" data-form="details">
+          <!-- Honeypot field -->
+          <input type="text" name="onq_website" class="onq-honeypot" tabindex="-1" autocomplete="off">
+
+          <div class="onq-form-group">
+            <label class="onq-form-label" for="onq-name">
+              Full name <span class="required">*</span>
+            </label>
+            <input
+              type="text"
+              id="onq-name"
+              name="name"
+              class="onq-form-input"
+              required
+              autocomplete="name"
+              value="${this.formData.name}"
+            >
+            <div class="onq-form-error onq-hidden" data-error="name"></div>
+          </div>
+
+          <div class="onq-form-group">
+            <label class="onq-form-label" for="onq-email">
+              Work email <span class="required">*</span>
+            </label>
+            <input
+              type="email"
+              id="onq-email"
+              name="email"
+              class="onq-form-input"
+              required
+              autocomplete="email"
+              value="${this.formData.email}"
+            >
+            <div class="onq-form-error onq-hidden" data-error="email"></div>
+            <div class="onq-form-hint">We'll send your confirmation here</div>
+          </div>
+
+          <div class="onq-form-group">
+            <label class="onq-form-label" for="onq-company">
+              Company <span class="required">*</span>
+            </label>
+            <input
+              type="text"
+              id="onq-company"
+              name="company"
+              class="onq-form-input"
+              required
+              autocomplete="organization"
+              value="${this.formData.company}"
+            >
+            <div class="onq-form-error onq-hidden" data-error="company"></div>
+          </div>
+
+          <div class="onq-form-group">
+            <label class="onq-form-label" for="onq-notes">
+              Notes (optional)
+            </label>
+            <textarea
+              id="onq-notes"
+              name="notes"
+              class="onq-form-textarea"
+              placeholder="Anything you'd like us to know?"
+            >${this.formData.notes}</textarea>
+          </div>
+
+          <div class="onq-btn-group">
+            <button type="button" class="onq-btn onq-btn-secondary" data-action="prev-step">
+              Back
+            </button>
+            <button type="submit" class="onq-btn onq-btn-primary">
+              Review booking
+            </button>
+          </div>
+        </form>
+      `;
+    }
+
+    renderConfirmStep() {
+      const startTime = this.selectedTime?.start;
+      const endTime = this.selectedTime?.end;
+
+      return `
+        <div class="onq-error-message onq-hidden" data-error="submit"></div>
+
+        <div class="onq-confirm-section">
+          <h3>Meeting Details</h3>
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Date</span>
+            <span class="onq-confirm-value">${this.formatDate(startTime)}</span>
+          </div>
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Time</span>
+            <span class="onq-confirm-value">${this.formatTime(startTime)} - ${this.formatTime(endTime)}</span>
+          </div>
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Timezone</span>
+            <span class="onq-confirm-value">${this.userTimezone}</span>
+          </div>
+        </div>
+
+        <div class="onq-confirm-section">
+          <h3>Your Details</h3>
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Name</span>
+            <span class="onq-confirm-value">${this.escapeHtml(this.formData.name)}</span>
+          </div>
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Email</span>
+            <span class="onq-confirm-value">${this.escapeHtml(this.formData.email)}</span>
+          </div>
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Company</span>
+            <span class="onq-confirm-value">${this.escapeHtml(this.formData.company)}</span>
+          </div>
+          ${this.formData.notes ? `
+          <div class="onq-confirm-row">
+            <span class="onq-confirm-label">Notes</span>
+            <span class="onq-confirm-value">${this.escapeHtml(this.formData.notes)}</span>
+          </div>
+          ` : ''}
+        </div>
+
+        <div class="onq-btn-group">
+          <button class="onq-btn onq-btn-secondary" data-action="prev-step">
+            Back
+          </button>
+          <button class="onq-btn onq-btn-primary" data-action="submit-booking">
+            Book a meeting
+          </button>
+        </div>
+
+        <div class="onq-privacy">
+          By booking, you agree to our <a href="https://onq.global/privacy-policy-2/" target="_blank" rel="noopener">Privacy Policy</a>
+        </div>
+      `;
+    }
+
+    renderSuccessStep() {
+      return `
+        <div class="onq-success">
+          <div class="onq-success-icon">
+            <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3">
+              <path d="M8 16l6 6 10-12"/>
+            </svg>
+          </div>
+          <h3>You're all set!</h3>
+          <p>Thanks for booking a meeting with OnQ.Global.</p>
+          <p>Look for a confirmation email at <strong>${this.escapeHtml(this.formData.email)}</strong> soon.</p>
+        </div>
+      `;
+    }
+
+    // ==========================================================================
+    // EVENT LISTENERS
+    // ==========================================================================
+    attachEventListeners() {
+      this.shadowRoot.addEventListener('click', (e) => {
+        const action = e.target.closest('[data-action]')?.dataset.action;
+        if (!action) return;
+
+        e.preventDefault();
+        this.handleAction(action, e.target.closest('[data-action]'));
+      });
+
+      this.shadowRoot.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (e.target.dataset.form === 'details') {
+          this.handleDetailsSubmit(e.target);
+        }
+      });
+
+      this.shadowRoot.addEventListener('change', (e) => {
+        const action = e.target.dataset.action;
+        if (action === 'change-timezone') {
+          this.handleTimezoneChange(e.target.value);
+        }
+      });
+    }
+
+    handleAction(action, element) {
+      const actions = {
+        'prev-month': () => this.changeMonth(-1),
+        'next-month': () => this.changeMonth(1),
+        'select-day': () => this.selectDay(element.dataset.date),
+        'select-time': () => this.selectTime(element.dataset.start, element.dataset.end),
+        'change-timezone': () => this.handleTimezoneChange(element.value),
+        'next-step': () => this.nextStep(),
+        'prev-step': () => this.prevStep(),
+        'submit-booking': () => this.submitBooking(element)
+      };
+
+      if (actions[action]) {
+        actions[action]();
+      }
+    }
+
+    // ==========================================================================
+    // CALENDAR LOGIC
+    // ==========================================================================
+    changeMonth(delta) {
+      this.currentMonth = new Date(this.currentMonth.getFullYear(), this.currentMonth.getMonth() + delta, 1);
+      this.render();
+      this.attachEventListeners();
+    }
+
+    selectDay(dateString) {
+      this.selectedDate = new Date(dateString);
+      this.selectedTime = null;
+
+      // Calculate best option for this day
+      this.bestOptionSlot = this.calculateBestOption(this.selectedDate);
+
+      this.pushAnalyticsEvent('onq_calendar_day_view', {
+        date: this.selectedDate.toISOString().split('T')[0]
+      });
+
+      this.render();
+      this.attachEventListeners();
+
+      // Focus on time slots
+      setTimeout(() => {
+        const firstSlot = this.shadowRoot.querySelector('.onq-timeslot');
+        if (firstSlot) firstSlot.focus();
+      }, 100);
+    }
+
+    selectTime(startString, endString) {
+      this.selectedTime = {
+        start: new Date(startString),
+        end: new Date(endString)
+      };
+
+      const isBestOption = this.bestOptionSlot &&
+        this.selectedTime.start.getTime() === this.bestOptionSlot.start.getTime();
+
+      this.pushAnalyticsEvent('onq_time_selected', {
+        time: this.formatTime(this.selectedTime.start),
+        timezone: this.userTimezone,
+        best_option: isBestOption
+      });
+
+      this.render();
+      this.attachEventListeners();
+    }
+
+    handleTimezoneChange(newTimezone) {
+      this.userTimezone = newTimezone;
+
+      // Recalculate best option for current date
+      if (this.selectedDate) {
+        this.bestOptionSlot = this.calculateBestOption(this.selectedDate);
+      }
+
+      this.render();
+      this.attachEventListeners();
+    }
+
+    isDayDisabled(date) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      // Past dates
+      if (date < today) return true;
+
+      // Weekends (0 = Sunday, 6 = Saturday)
+      const dayOfWeek = date.getDay();
+      if (dayOfWeek === 0 || dayOfWeek === 6) return true;
+
+      // Holidays
+      const dateString = date.toISOString().split('T')[0];
+      if (this.config.holidays.includes(dateString)) return true;
+
+      return false;
+    }
+
+    isSameDay(date1, date2) {
+      return date1.getFullYear() === date2.getFullYear() &&
+        date1.getMonth() === date2.getMonth() &&
+        date1.getDate() === date2.getDate();
+    }
+
+    getAvailableTimeSlots(date) {
+      const slots = [];
+      const [startHour, startMinute] = this.config.businessHours.start.split(':').map(Number);
+      const [endHour, endMinute] = this.config.businessHours.end.split(':').map(Number);
+
+      const now = new Date();
+      const minNotice = this.config.minNoticeMinutes * 60 * 1000;
+      const slotInterval = this.config.slotIntervalMinutes * 60 * 1000;
+      const slotDuration = this.config.slotIntervalMinutes * 60 * 1000;
+
+      let currentSlot = new Date(date);
+      currentSlot.setHours(startHour, startMinute, 0, 0);
+
+      const endTime = new Date(date);
+      endTime.setHours(endHour, endMinute, 0, 0);
+
+      while (currentSlot < endTime) {
+        const slotEnd = new Date(currentSlot.getTime() + slotDuration);
+
+        // Check if slot is at least minNoticeMinutes from now
+        if (currentSlot.getTime() - now.getTime() >= minNotice) {
+          slots.push({
+            start: new Date(currentSlot),
+            end: slotEnd
+          });
+        }
+
+        currentSlot = new Date(currentSlot.getTime() + slotInterval);
+      }
+
+      return slots;
+    }
+
+    calculateBestOption(date) {
+      const slots = this.getAvailableTimeSlots(date);
+      if (slots.length === 0) return null;
+
+      // Try to find 10:00 AM slot
+      const preferred = slots.find(slot => {
+        const hour = slot.start.getHours();
+        const minute = slot.start.getMinutes();
+        return hour === 10 && minute === 0;
+      });
+
+      // Otherwise return first available
+      return preferred || slots[0];
+    }
+
+    // ==========================================================================
+    // FORM HANDLING
+    // ==========================================================================
+    handleDetailsSubmit(form) {
+      const formData = new FormData(form);
+
+      // Check honeypot
+      if (formData.get('onq_website')) {
+        console.warn('OnQ Booking: Spam detected (honeypot)');
+        return;
+      }
+
+      // Validate fields
+      const errors = {};
+
+      const name = formData.get('name').trim();
+      if (!name) {
+        errors.name = 'Please enter your name';
+      }
+
+      const email = formData.get('email').trim();
+      if (!email) {
+        errors.email = 'Please enter your email';
+      } else if (!this.isValidEmail(email)) {
+        errors.email = 'Please enter a valid work email';
+      } else if (this.isFreeEmailDomain(email)) {
+        errors.email = 'Please use your work email';
+      }
+
+      const company = formData.get('company').trim();
+      if (!company) {
+        errors.company = 'Please enter your company';
+      }
+
+      // Show errors
+      if (Object.keys(errors).length > 0) {
+        this.showFormErrors(errors);
+        return;
+      }
+
+      // Save form data
+      this.formData = {
+        name,
+        email,
+        company,
+        notes: formData.get('notes').trim()
+      };
+
+      this.pushAnalyticsEvent('onq_details_step_view');
+      this.nextStep();
+    }
+
+    showFormErrors(errors) {
+      for (const [field, message] of Object.entries(errors)) {
+        const errorEl = this.shadowRoot.querySelector(`[data-error="${field}"]`);
+        const inputEl = this.shadowRoot.querySelector(`[name="${field}"]`);
+
+        if (errorEl) {
+          errorEl.textContent = message;
+          errorEl.classList.remove('onq-hidden');
+        }
+
+        if (inputEl) {
+          inputEl.classList.add('error');
+          inputEl.addEventListener('input', () => {
+            inputEl.classList.remove('error');
+            errorEl?.classList.add('onq-hidden');
+          }, { once: true });
+        }
+      }
+    }
+
+    isValidEmail(email) {
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    }
+
+    isFreeEmailDomain(email) {
+      const freeDomains = [
+        'gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com',
+        'aol.com', 'icloud.com', 'mail.com', 'protonmail.com'
+      ];
+      const domain = email.split('@')[1]?.toLowerCase();
+      return freeDomains.includes(domain);
+    }
+
+    // ==========================================================================
+    // STEP NAVIGATION
+    // ==========================================================================
+    nextStep() {
+      if (this.currentStep < 3) {
+        this.currentStep++;
+        this.render();
+        this.attachEventListeners();
+
+        // Focus management
+        setTimeout(() => {
+          const activeStep = this.shadowRoot.querySelector('.onq-step.active');
+          const firstFocusable = activeStep?.querySelector('button, input, select, textarea');
+          firstFocusable?.focus();
+        }, 100);
+      }
+    }
+
+    prevStep() {
+      if (this.currentStep > 1) {
+        this.currentStep--;
+        this.render();
+        this.attachEventListeners();
+      }
+    }
+
+    // ==========================================================================
+    // SUBMISSION
+    // ==========================================================================
+    async submitBooking(button) {
+      // Check time-to-complete (anti-spam)
+      const timeSpent = Date.now() - this.widgetStartTime;
+      if (timeSpent < 5000) {
+        console.warn('OnQ Booking: Submission too fast');
+        return;
+      }
+
+      // Disable button and show loading
+      button.disabled = true;
+      button.classList.add('onq-btn-loading');
+
+      this.pushAnalyticsEvent('onq_submit_attempt');
+
+      // Prepare payload
+      const payload = {
+        start_time: this.selectedTime.start.toISOString(),
+        end_time: this.selectedTime.end.toISOString(),
+        timezone: this.userTimezone,
+        name: this.formData.name,
+        email: this.formData.email,
+        company: this.formData.company,
+        notes: this.formData.notes,
+        page_url: window.location.href,
+        utm_source: this.getUrlParam('utm_source'),
+        utm_medium: this.getUrlParam('utm_medium'),
+        utm_campaign: this.getUrlParam('utm_campaign'),
+        utm_term: this.getUrlParam('utm_term'),
+        utm_content: this.getUrlParam('utm_content')
+      };
+
+      try {
+        const response = await this.postJSON(this.config.postEndpoint, payload);
+
+        if (response.ok) {
+          this.pushAnalyticsEvent('onq_submit_success', {
+            timezone: this.userTimezone,
+            company: this.formData.company
+          });
+
+          // Show success
+          const container = this.shadowRoot.querySelector('.onq-step[data-step="3"]');
+          container.innerHTML = this.renderSuccessStep();
+        } else {
+          throw new Error('Submission failed');
+        }
+      } catch (error) {
+        console.error('OnQ Booking submission error:', error);
+
+        const errorEl = this.shadowRoot.querySelector('[data-error="submit"]');
+        if (errorEl) {
+          errorEl.textContent = 'Something went wrong. Please try again or contact us directly.';
+          errorEl.classList.remove('onq-hidden');
+        }
+
+        button.disabled = false;
+        button.classList.remove('onq-btn-loading');
+      }
+    }
+
+    async postJSON(url, data) {
+      // Mock implementation for development
+      // Replace with real fetch in production
+      console.log('OnQ Booking: Submitting to', url, data);
+
+      // Simulate network delay
+      await new Promise(resolve => setTimeout(resolve, 1000));
+
+      // Uncomment for real implementation:
+      /*
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(data)
+      });
+
+      return response;
+      */
+
+      // Mock success response
+      return { ok: true };
+    }
+
+    // ==========================================================================
+    // UTILITIES
+    // ==========================================================================
+    formatDate(date) {
+      if (!date) return '';
+      return new Date(date).toLocaleDateString('en-US', {
+        weekday: 'long',
+        month: 'long',
+        day: 'numeric',
+        year: 'numeric'
+      });
+    }
+
+    formatTime(date) {
+      if (!date) return '';
+      return new Date(date).toLocaleTimeString('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+        timeZone: this.userTimezone
+      });
+    }
+
+    escapeHtml(text) {
+      const map = {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#039;'
+      };
+      return text.replace(/[&<>"']/g, m => map[m]);
+    }
+
+    getUrlParam(param) {
+      const urlParams = new URLSearchParams(window.location.search);
+      return urlParams.get(param) || '';
+    }
+
+    pushAnalyticsEvent(eventName, params = {}) {
+      if (typeof window.dataLayer !== 'undefined') {
+        window.dataLayer.push({
+          event: eventName,
+          ...params
+        });
+      }
+    }
+  }
+
+  // ============================================================================
+  // INITIALIZATION
+  // ============================================================================
+  function initOnQBookingWidget() {
+    const host = document.getElementById('onq-booker');
+    if (!host) {
+      console.warn('OnQ Booking Widget: Host element #onq-booker not found');
+      return;
+    }
+
+    new OnQBookingWidget(host, ONQ_WIDGET_CONFIG);
+  }
+
+  // Auto-initialize when DOM is ready
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initOnQBookingWidget);
+  } else {
+    initOnQBookingWidget();
+  }
+})();
+</script>
+
+<!--
+  ============================================================================
+  WordPress REST API Endpoint (PHP)
+  ============================================================================
+
+  Add this to your theme's functions.php or a custom plugin:
+
+  // Register REST API endpoint for meeting requests
+  add_action('rest_api_init', function () {
+      register_rest_route('onq/v1', '/meeting-request', array(
+          'methods' => 'POST',
+          'callback' => 'onq_handle_meeting_request',
+          'permission_callback' => '__return_true', // Add proper nonce validation in production
+      ));
+  });
+
+  function onq_handle_meeting_request($request) {
+      // Get parameters
+      $params = $request->get_json_params();
+
+      // Validate required fields
+      $required = ['start_time', 'end_time', 'timezone', 'name', 'email', 'company'];
+      foreach ($required as $field) {
+          if (empty($params[$field])) {
+              return new WP_Error('missing_field', "Missing required field: $field", ['status' => 400]);
+          }
+      }
+
+      // Sanitize inputs
+      $start_time = sanitize_text_field($params['start_time']);
+      $end_time = sanitize_text_field($params['end_time']);
+      $timezone = sanitize_text_field($params['timezone']);
+      $name = sanitize_text_field($params['name']);
+      $email = sanitize_email($params['email']);
+      $company = sanitize_text_field($params['company']);
+      $notes = sanitize_textarea_field($params['notes'] ?? '');
+      $page_url = esc_url($params['page_url'] ?? '');
+
+      // Validate email
+      if (!is_email($email)) {
+          return new WP_Error('invalid_email', 'Invalid email address', ['status' => 400]);
+      }
+
+      // Format dates for display
+      $start_dt = new DateTime($start_time, new DateTimeZone($timezone));
+      $end_dt = new DateTime($end_time, new DateTimeZone($timezone));
+      $formatted_date = $start_dt->format('l, F j, Y');
+      $formatted_time = $start_dt->format('g:i A') . ' - ' . $end_dt->format('g:i A');
+
+      // Prepare email
+      $to = 'gilbert.intabo@onq.global';
+      $subject = '📅 New Meeting Request from ' . $name;
+
+      $message = "New meeting request from the OnQ.Global website:\n\n";
+      $message .= "=== Meeting Details ===\n";
+      $message .= "Date: {$formatted_date}\n";
+      $message .= "Time: {$formatted_time} {$timezone}\n\n";
+      $message .= "=== Contact Details ===\n";
+      $message .= "Name: {$name}\n";
+      $message .= "Email: {$email}\n";
+      $message .= "Company: {$company}\n";
+
+      if (!empty($notes)) {
+          $message .= "\n=== Notes ===\n{$notes}\n";
+      }
+
+      if (!empty($page_url)) {
+          $message .= "\n=== Source ===\n{$page_url}\n";
+      }
+
+      // UTM parameters
+      $utm_params = [];
+      foreach (['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content'] as $utm) {
+          if (!empty($params[$utm])) {
+              $utm_params[$utm] = sanitize_text_field($params[$utm]);
+          }
+      }
+
+      if (!empty($utm_params)) {
+          $message .= "\n=== UTM Parameters ===\n";
+          foreach ($utm_params as $key => $value) {
+              $message .= ucfirst(str_replace('utm_', '', $key)) . ": {$value}\n";
+          }
+      }
+
+      $message .= "\n---\n";
+      $message .= "Sent from OnQ.Global Book a Meeting Widget\n";
+      $message .= "Time: " . current_time('mysql') . " (Server time)\n";
+
+      // Email headers
+      $headers = [
+          'From: OnQ.Global Website <noreply@onq.global>',
+          'Reply-To: ' . $name . ' <' . $email . '>',
+          'Content-Type: text/plain; charset=UTF-8'
+      ];
+
+      // Send email
+      $sent = wp_mail($to, $subject, $message, $headers);
+
+      if (!$sent) {
+          error_log('OnQ Meeting Request: Failed to send email for ' . $email);
+          return new WP_Error('email_failed', 'Failed to send email', ['status' => 500]);
+      }
+
+      // Log to database (optional)
+      // You could save to a custom post type or table here
+
+      return [
+          'success' => true,
+          'message' => 'Meeting request submitted successfully'
+      ];
+  }
+
+  ============================================================================
+  Installation Instructions
+  ============================================================================
+
+  1. In WordPress admin, go to: Avada → Code Snippets
+  2. Click "Add New Snippet"
+  3. Set Type to "HTML"
+  4. Paste this ENTIRE file content
+  5. Set location where you want the widget to appear (or use shortcode)
+  6. Save the snippet
+
+  Alternatively, use shortcode in any page/post:
+  [fusion_code]<div id="onq-booker"></div>[/fusion_code]
+
+  Then add this file content as a separate code snippet with "Everywhere" location.
+
+  ============================================================================
+  Configuration
+  ============================================================================
+
+  Modify the ONQ_WIDGET_CONFIG object at the top of the script to customize:
+  - Business hours
+  - Slot intervals
+  - Minimum notice time
+  - Holidays
+  - Theme colors
+  - API endpoint
+
+  ============================================================================
+-->
